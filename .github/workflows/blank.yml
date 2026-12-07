@@ -30,17 +30,20 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@${ESP32_CORE_VERSION}
 
-      - name: Install ESP32 BLE Keyboard library
+      - name: Install NimBLE keyboard libraries
         run: |
+          arduino-cli lib install "NimBLE-Arduino@1.4.3"
           mkdir -p "$HOME/Arduino/libraries"
-          git clone --depth 1 https://github.com/T-vK/ESP32-BLE-Keyboard.git \
-            "$HOME/Arduino/libraries/ESP32-BLE-Keyboard"
+          git clone --depth 1 https://github.com/wakwak-koba/ESP32-NimBLE-Keyboard.git \
+            "$HOME/Arduino/libraries/ESP32-NimBLE-Keyboard"
 
       - name: Prepare sketch folder
         run: |
           INO=$(find . -type f -name "*.ino" -not -path "./build/*" -not -path "./.git/*" | head -n 1)
           if [ -z "$INO" ]; then
-            echo "::error::Walang .ino file na nakita sa repo"
+            echo "Mga file na nasa repo:"
+            find . -not -path "./.git/*" | head -n 50
+            echo "::error::Walang .ino file na nakita sa repo. I-upload ang VanlynOkeY_Keypad_BT.ino sa repo."
             exit 1
           fi
           echo "Nakita: $INO"
