@@ -1,36 +1,99 @@
-# This is a basic workflow to help you get started with Actions
+name: Build VanlynOkeY Keypad BT
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
+    branches: [ main, master ]
   pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+env:
+  SKETCH_NAME: VanlynOkeY_Keypad_BT
+  # ESP32-C3 Super Mini: USB CDC On Boot enabled para gumana ang Serial sa USB
+  FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc,FlashMode=dio,PartitionScheme=default
+  ESP32_CORE_VERSION: 2.0.17
+
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
     runs-on: ubuntu-latest
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
 
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Install ESP32 core
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@${ESP32_CORE_VERSION}
+
+      - name: Install ESP32 BLE Keyboard library
+        run: |
+          mkdir -p "$HOME/Arduino/libraries"
+          git clone --depth 1 https://github.com/T-vK/ESP32-BLE-Keyboard.git \
+            "$HOME/Arduino/libraries/ESP32-BLE-Keyboard"
+
+      - name: Prepare sketch folder
+        run: |
+          INO=$(find . -type f -name "*.ino" -not -path "./build/*" -not -path "./.git/*" | head -n 1)
+          if [ -z "$INO" ]; then
+            echo "::error::Walang .ino file na nakita sa repo"
+            exit 1
+          fi
+          echo "Nakita: $INO"
+          SRC_DIR=$(dirname "$INO")
+          mkdir -p "/tmp/sketch/${SKETCH_NAME}"
+          cp "$INO" "/tmp/sketch/${SKETCH_NAME}/${SKETCH_NAME}.ino"
+          find "$SRC_DIR" -maxdepth 1 -type f \( -name "*.h" -o -name "*.cpp" -o -name "*.c" \) -exec cp {} "/tmp/sketch/${SKETCH_NAME}/" \;
+          ls -la "/tmp/sketch/${SKETCH_NAME}"
+
+      - name: Compile sketch
+        run: |
+          arduino-cli compile \
+            --fqbn "${FQBN}" \
+            --output-dir build \
+            --warnings default \
+            "/tmp/sketch/${SKETCH_NAME}"
+
+      - name: List output
+        run: ls -lh build
+
+      - name: Create merged bin
+        run: |
+          cd build
+          BASE="${SKETCH_NAME}.ino"
+          if [ ! -f "${BASE}.merged.bin" ]; then
+            echo "Walang merged.bin mula sa arduino-cli, gagawa gamit ang esptool"
+            ESPTOOL=$(find "$HOME/.arduino15/packages/esp32/tools/esptool_py" -name esptool.py | head -n 1)
+            BOOTAPP=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/partitions" -name boot_app0.bin | head -n 1)
+            python3 "$ESPTOOL" --chip esp32c3 merge_bin \
+              -o "${BASE}.merged.bin" \
+              --flash_mode dio --flash_freq 80m --flash_size 4MB \
+              0x0     "${BASE}.bootloader.bin" \
+              0x8000  "${BASE}.partitions.bin" \
+              0xe000  "$BOOTAPP" \
+              0x10000 "${BASE}.bin"
+          fi
+          cp "${BASE}.merged.bin" "../${SKETCH_NAME}_merged.bin"
+          ls -lh "../${SKETCH_NAME}_merged.bin"
+
+      - name: Upload merged bin (flash at 0x0)
+        uses: actions/upload-artifact@v4
+        with:
+          name: VanlynOkeY_Keypad_BT_merged_bin
+          path: ${{ env.SKETCH_NAME }}_merged.bin
+          if-no-files-found: error
+
+      - name: Upload all firmware files
+        uses: actions/upload-artifact@v4
+        with:
+          name: VanlynOkeY_Keypad_BT_firmware_all
+          path: |
+            build/*.bin
+            build/*.elf
+            build/*.map
+          if-no-files-found: error
+          
