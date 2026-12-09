@@ -160,7 +160,7 @@ enum SpecialKey {
   DOWN_KEY, RIGHT_KEY
 };
 
-void specialAction(SpecialKey key) {
+void specialAction(int key) {
   if (!connected) return;
 
   switch (key) {
