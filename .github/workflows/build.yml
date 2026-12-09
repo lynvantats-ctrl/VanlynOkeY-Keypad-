@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+env:
+  SKETCH_NAME: VanlynOkeY_Keypad_BT
+  ESP32_CORE_VERSION: 3.3.6
+  # ESP32-C3 Super Mini: USB CDC On Boot para gumana ang Serial, DIO flash mode
+  FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc,FlashMode=dio,PartitionScheme=default
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,43 +27,77 @@ jobs:
         uses: arduino/setup-arduino-cli@v2
 
       - name: Configure Arduino
-        run: arduino-cli config init
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
       - name: Update ESP32 board index
         run: arduino-cli core update-index
 
       - name: Install ESP32 C3 Core
-        run: arduino-cli core install esp32:esp32@3.3.6
+        run: arduino-cli core install esp32:esp32@${ESP32_CORE_VERSION}
 
       - name: Find and Prepare Sketch
         run: |
           SKETCH_FILE=$(find . -type f \
-            -name "VanlynOkeY_Keypad_BT.ino" \
+            -name "${SKETCH_NAME}.ino" \
             -not -path "./.git/*" \
+            -not -path "./build-sketch/*" \
             -print -quit)
 
           if [ -z "$SKETCH_FILE" ]; then
             echo "ERROR: INO FILE NOT FOUND!"
-            find . -type f
+            find . -type f -not -path "./.git/*"
             exit 1
           fi
 
           echo "Found sketch: $SKETCH_FILE"
 
-          mkdir -p build-sketch/VanlynOkeY_Keypad_BT
-          cp -a "$(dirname "$SKETCH_FILE")/." \
-            build-sketch/VanlynOkeY_Keypad_BT/
+          mkdir -p "build-sketch/${SKETCH_NAME}"
+          cp "$SKETCH_FILE" "build-sketch/${SKETCH_NAME}/${SKETCH_NAME}.ino"
+          find "$(dirname "$SKETCH_FILE")" -maxdepth 1 -type f \
+            \( -name "*.h" -o -name "*.cpp" -o -name "*.c" \) \
+            -exec cp {} "build-sketch/${SKETCH_NAME}/" \;
+          ls -la "build-sketch/${SKETCH_NAME}"
 
       - name: Compile ESP32 C3 Firmware
         run: |
           mkdir -p build
-
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32c3 \
+            --fqbn "${FQBN}" \
             --output-dir build \
-            build-sketch/VanlynOkeY_Keypad_BT
+            --warnings default \
+            "build-sketch/${SKETCH_NAME}"
 
-      - name: Upload Firmware BIN
+      - name: Create merged bin (flash at 0x0)
+        run: |
+          cd build
+          ls -lh
+          BASE="${SKETCH_NAME}.ino"
+          if [ ! -f "${BASE}.merged.bin" ]; then
+            echo "Walang merged.bin mula sa arduino-cli, gagawa gamit ang esptool"
+            pip install esptool
+            BOOTAPP=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/partitions" -name boot_app0.bin | head -n 1)
+            python3 -m esptool --chip esp32c3 merge_bin \
+              -o "${BASE}.merged.bin" \
+              --flash_mode dio --flash_freq 80m --flash_size 4MB \
+              0x0     "${BASE}.bootloader.bin" \
+              0x8000  "${BASE}.partitions.bin" \
+              0xe000  "$BOOTAPP" \
+              0x10000 "${BASE}.bin"
+          fi
+          cp "${BASE}.merged.bin" "../${SKETCH_NAME}_merged.bin"
+          ls -lh "../${SKETCH_NAME}_merged.bin"
+
+      - name: Upload Merged BIN (flash at 0x0)
+        uses: actions/upload-artifact@v4
+        with:
+          name: VanlynOkeY-Keypad-BT-Merged-BIN
+          path: ${{ env.SKETCH_NAME }}_merged.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Firmware BIN files
         uses: actions/upload-artifact@v4
         with:
           name: VanlynOkeY-Keypad-BT-Firmware
