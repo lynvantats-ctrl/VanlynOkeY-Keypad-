@@ -20,6 +20,18 @@
 #define DEBOUNCE          30    // ms
 #define KEY_HOLD_MS       20    // ms (hawak ng bawat key)
 
+// Kailangang nasa itaas ito (bago ang kahit anong function) para hindi mag-error ang
+// auto-generated prototypes ng Arduino.
+enum SpecialKey {
+  BGV, MELODY,
+  VOL_UP, VOL_DOWN,
+  TEMP_UP, TEMP_DOWN,
+  NEXT_SONG, STOP_DELETE,
+  PLAY_PAUSE, RESERVE,
+  LEFT_KEY, UP_KEY, SELECT_KEY,
+  DOWN_KEY, RIGHT_KEY
+};
+
 // 5x5 matrix GPIO
 const uint8_t ROWS[5] = {0, 1, 2, 3, 4};
 const uint8_t COLS[5] = {5, 6, 7, 8, 9};
@@ -117,16 +129,6 @@ void sendConsumer(uint16_t usage) {
 }
 
 // ---------------- Special buttons ----------------
-enum SpecialKey {
-  BGV, MELODY,
-  VOL_UP, VOL_DOWN,
-  TEMP_UP, TEMP_DOWN,
-  NEXT_SONG, STOP_DELETE,
-  PLAY_PAUSE, RESERVE,
-  LEFT_KEY, UP_KEY, SELECT_KEY,
-  DOWN_KEY, RIGHT_KEY
-};
-
 // Stop -> Delete (multi-tap): 1st = Media Stop, 2nd (sa loob ng 700ms) = Backspace
 uint8_t  stopState = 0;
 uint32_t lastStopTap = 0;
