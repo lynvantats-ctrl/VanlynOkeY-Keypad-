@@ -1,295 +1,363 @@
-/*
-  VanlynOkeY Keypad by Jovanie and Eddielyn
-  5 x 5 matrix - number-first multi-tap with letters
-  Board  : ESP32-C3 Super Mini
-  Library: ESP32 BLE Keyboard (T-vK) sa NimBLE mode (-DUSE_NIMBLE) + NimBLE-Arduino 1.4.3
-  BLE name: "VanlynOkeY Keypad BT"
 
-  Rows (output) : GPIO0, GPIO1, GPIO2, GPIO3, GPIO4
-  Cols (input)  : GPIO5, GPIO6, GPIO7, GPIO8, GPIO9   (INPUT_PULLUP)
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLEHIDDevice.h>
+#include <HIDTypes.h>
 
-  Layout (row x column)
-        C1(5)     C2(6)    C3(7)    C4(8)     C5(9)
-  R1(0) BGV       1 ABC    2 DEF    3 GHI     Melody
-  R2(1) Vol+      4 JKL    5 MNO    6 PQR     Temp+  (F6)
-  R3(2) Vol-      7 STU    8 VWX    9 YZ      Temp-  (F5)
-  R4(3) NextSong  Stop/Del 0/Space  Play/Pause Reserve
-  R5(4) Left      Up       Ok/Sel   Down      Right
-*/
+#define DEVICE_NAME "VanlynOkeY Keypad BT"
+#define MULTITAP_TIMEOUT 700
+#define DEBOUNCE 35
 
-#include <BleKeyboard.h>
+// 5x5 matrix GPIO
+const uint8_t ROWS[5] = {0, 1, 2, 3, 4};
+const uint8_t COLS[5] = {5, 6, 7, 8, 9};
 
-#define DEVICE_NAME  "VanlynOkeY Keypad BT"
-#define DEVICE_MFR   "Jovanie & Eddielyn"
+// BLE HID
+BLEHIDDevice *hid;
+BLECharacteristic *keyboardInput;
+BLECharacteristic *consumerInput;
+volatile bool connected = false;
 
-BleKeyboard bleKeyboard(DEVICE_NAME, DEVICE_MFR, 100);
-
-// ---------------- Settings ----------------
-const uint16_t MULTITAP_TIMEOUT_MS = 700;   // TIMEOUT: 700ms
-const uint8_t  DEBOUNCE_MS         = 25;
-const uint8_t  SCAN_INTERVAL_MS    = 2;
-const uint8_t  KEY_HOLD_MS         = 20;    // gaano katagal hawak ang bawat key (para hindi ma-miss ng phone/TV)
-const uint8_t  BACKSPACE_GAP_MS    = 30;    // pagitan ng Backspace at kasunod na letra (multi-tap)
-
-#define DEBUG_SERIAL 1                      // 1 = may print sa Serial Monitor (115200)
-#if DEBUG_SERIAL
-  #define DBG(...)  do { if (Serial) Serial.printf(__VA_ARGS__); } while (0)
-#else
-  #define DBG(...)
-#endif
-
-// Mga key na walang nakasaad na function sa larawan - palitan kung gusto
-#define KEY_BGV      KEY_F1
-#define KEY_MELODY   KEY_F2
-#define KEY_RESERVE  KEY_F3
-#define KEY_TEMP_DN  KEY_F5
-#define KEY_TEMP_UP  KEY_F6
-
-// ---------------- Matrix pins ----------------
-const uint8_t ROWS = 5;
-const uint8_t COLS = 5;
-const uint8_t rowPins[ROWS] = {0, 1, 2, 3, 4};
-const uint8_t colPins[COLS] = {5, 6, 7, 8, 9};
-
-// ---------------- Action types ----------------
-enum Kind : uint8_t { K_NONE, K_CHAR, K_KEY, K_MEDIA };
-
-struct Action {
-  Kind           kind;
-  uint8_t        key;     // K_CHAR (ASCII) o K_KEY (special key)
-  const uint8_t* media;   // K_MEDIA (MediaKeyReport)
+// Keyboard report
+struct KeyboardReport {
+  uint8_t modifier;
+  uint8_t reserved;
+  uint8_t keys[6];
 };
 
-#define CH(c)  {K_CHAR,  (uint8_t)(c), nullptr}
-#define KY(k)  {K_KEY,   (uint8_t)(k), nullptr}
-#define MD(m)  {K_MEDIA, 0, (const uint8_t*)(m)}
+KeyboardReport report = {};
+const KeyboardReport emptyReport = {};
 
-// Isang button = hanggang 4 na tap (multi-tap)
-struct KeyDef {
-  uint8_t count;       // ilan ang tap sa cycle (0 = walang function)
-  Action  taps[4];
+// Consumer control report
+uint16_t consumerReport = 0;
+
+// HID Report Descriptor:
+// Keyboard + Consumer Control
+static const uint8_t reportMap[] = {
+  0x05, 0x01,
+  0x09, 0x06,
+  0xA1, 0x01,
+  0x85, 0x01,
+  0x05, 0x07,
+  0x19, 0xE0,
+  0x29, 0xE7,
+  0x15, 0x00,
+  0x25, 0x01,
+  0x75, 0x01,
+  0x95, 0x08,
+  0x81, 0x02,
+  0x95, 0x01,
+  0x75, 0x08,
+  0x81, 0x01,
+  0x95, 0x06,
+  0x75, 0x08,
+  0x15, 0x00,
+  0x25, 0x65,
+  0x05, 0x07,
+  0x19, 0x00,
+  0x29, 0x65,
+  0x81, 0x00,
+  0xC0,
+
+  0x05, 0x0C,
+  0x09, 0x01,
+  0xA1, 0x01,
+  0x85, 0x02,
+  0x15, 0x00,
+  0x26, 0xFF, 0x03,
+  0x19, 0x00,
+  0x2A, 0xFF, 0x03,
+  0x75, 0x10,
+  0x95, 0x01,
+  0x81, 0x00,
+  0xC0
 };
 
-// Media keys
-static const MediaKeyReport MK_VOL_UP   = {KEY_MEDIA_VOLUME_UP[0],   KEY_MEDIA_VOLUME_UP[1]};
-static const MediaKeyReport MK_VOL_DN   = {KEY_MEDIA_VOLUME_DOWN[0], KEY_MEDIA_VOLUME_DOWN[1]};
-static const MediaKeyReport MK_NEXT     = {KEY_MEDIA_NEXT_TRACK[0],  KEY_MEDIA_NEXT_TRACK[1]};
-static const MediaKeyReport MK_PLAYPAUS = {KEY_MEDIA_PLAY_PAUSE[0],  KEY_MEDIA_PLAY_PAUSE[1]};
-static const MediaKeyReport MK_STOP     = {KEY_MEDIA_STOP[0],        KEY_MEDIA_STOP[1]};
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    connected = true;
+  }
 
-// ---------------- Keymap [row][col] ----------------
-const KeyDef keymap[ROWS][COLS] = {
-  // ROW 1 (GPIO0)
-  {
-    {1, {KY(KEY_BGV)}},
-    {4, {CH('1'), CH('A'), CH('B'), CH('C')}},
-    {4, {CH('2'), CH('D'), CH('E'), CH('F')}},
-    {4, {CH('3'), CH('G'), CH('H'), CH('I')}},
-    {1, {KY(KEY_MELODY)}},
-  },
-  // ROW 2 (GPIO1)
-  {
-    {1, {MD(MK_VOL_UP)}},
-    {4, {CH('4'), CH('J'), CH('K'), CH('L')}},
-    {4, {CH('5'), CH('M'), CH('N'), CH('O')}},
-    {4, {CH('6'), CH('P'), CH('Q'), CH('R')}},
-    {1, {KY(KEY_TEMP_UP)}},
-  },
-  // ROW 3 (GPIO2)
-  {
-    {1, {MD(MK_VOL_DN)}},
-    {4, {CH('7'), CH('S'), CH('T'), CH('U')}},
-    {4, {CH('8'), CH('V'), CH('W'), CH('X')}},
-    {3, {CH('9'), CH('Y'), CH('Z')}},
-    {1, {KY(KEY_TEMP_DN)}},
-  },
-  // ROW 4 (GPIO3)
-  {
-    {1, {MD(MK_NEXT)}},
-    {2, {MD(MK_STOP), KY(KEY_BACKSPACE)}},      // Stop -> Delete
-    {2, {CH('0'), CH(' ')}},                    // 0 -> Space
-    {1, {MD(MK_PLAYPAUS)}},
-    {1, {KY(KEY_RESERVE)}},
-  },
-  // ROW 5 (GPIO4)
-  {
-    {1, {KY(KEY_LEFT_ARROW)}},
-    {1, {KY(KEY_UP_ARROW)}},
-    {1, {KY(KEY_RETURN)}},                      // OK / Select
-    {1, {KY(KEY_DOWN_ARROW)}},
-    {1, {KY(KEY_RIGHT_ARROW)}},
-  },
+  void onDisconnect(BLEServer *server) override {
+    connected = false;
+    delay(200);
+    server->getAdvertising()->start();
+  }
 };
 
-// ---------------- State ----------------
-bool     stableState[ROWS][COLS];
-bool     lastRaw[ROWS][COLS];
-uint32_t lastChange[ROWS][COLS];
+// Send keyboard key
+void sendKey(uint8_t key, bool shift = false) {
+  if (!connected) return;
 
-int8_t   mtRow = -1, mtCol = -1;   // huling multi-tap key
-uint8_t  mtIndex = 0;              // anong tap na
-Kind     mtLastKind = K_NONE;      // uri ng huling na-send
-uint32_t mtLastTime = 0;
+  report = {};
+  report.modifier = shift ? 0x02 : 0x00;
+  report.keys[0] = key;
 
-// ---------------- Helpers ----------------
-void tapKey(uint8_t k) {
-  bleKeyboard.press(k);
-  delay(KEY_HOLD_MS);
-  bleKeyboard.release(k);
-  delay(5);
+  keyboardInput->setValue(
+    (uint8_t *)&report, sizeof(report));
+  keyboardInput->notify();
+
+  delay(20);
+
+  keyboardInput->setValue(
+    (uint8_t *)&emptyReport, sizeof(emptyReport));
+  keyboardInput->notify();
 }
 
-void tapMedia(const MediaKeyReport& m) {
-  bleKeyboard.press(m);
-  delay(KEY_HOLD_MS);
-  bleKeyboard.release(m);
-  delay(5);
+// ASCII to HID keyboard
+void sendCharacter(char ch) {
+  uint8_t key = 0;
+  bool shift = false;
+
+  if (ch >= 'a' && ch <= 'z') {
+    key = 0x04 + ch - 'a';
+  }
+  else if (ch >= 'A' && ch <= 'Z') {
+    key = 0x04 + ch - 'A';
+    shift = true;
+  }
+  else if (ch >= '1' && ch <= '9') {
+    key = 0x1E + ch - '1';
+  }
+  else if (ch == '0') {
+    key = 0x27;
+  }
+  else if (ch == ' ') {
+    key = 0x2C;
+  }
+
+  if (key) sendKey(key, shift);
 }
 
-void sendAction(const Action& a) {
-  switch (a.kind) {
-    case K_CHAR:
-    case K_KEY:
-      tapKey(a.key);
-      break;
-    case K_MEDIA:
-      tapMedia(*(const MediaKeyReport*)a.media);
-      break;
-    default:
-      break;
+// Media / Consumer control
+void sendConsumer(uint16_t usage) {
+  if (!connected) return;
+
+  consumerReport = usage;
+
+  consumerInput->setValue(
+    (uint8_t *)&consumerReport, 2);
+  consumerInput->notify();
+
+  delay(30);
+
+  consumerReport = 0;
+  consumerInput->setValue(
+    (uint8_t *)&consumerReport, 2);
+  consumerInput->notify();
+}
+
+// Special buttons
+enum SpecialKey {
+  BGV, MELODY,
+  VOL_UP, VOL_DOWN,
+  TEMP_UP, TEMP_DOWN,
+  NEXT_SONG, STOP_DELETE,
+  PLAY_PAUSE, RESERVE,
+  LEFT_KEY, UP_KEY, SELECT_KEY,
+  DOWN_KEY, RIGHT_KEY
+};
+
+void specialAction(SpecialKey key) {
+  if (!connected) return;
+
+  switch (key) {
+    case BGV:         sendKey(0x3A); break; // F1
+    case MELODY:      sendKey(0x3B); break; // F2
+
+    case VOL_UP:      sendConsumer(0x00E9); break;
+    case VOL_DOWN:    sendConsumer(0x00EA); break;
+
+    case TEMP_UP:     sendKey(0x4B); break;
+    case TEMP_DOWN:   sendKey(0x4E); break;
+
+    case NEXT_SONG:   sendConsumer(0x00B5); break;
+    case STOP_DELETE: sendKey(0x2A); break;
+    case PLAY_PAUSE:  sendConsumer(0x00CD); break;
+
+    case RESERVE:     sendKey(0x45); break; // F12
+
+    case LEFT_KEY:    sendKey(0x50); break;
+    case UP_KEY:      sendKey(0x52); break;
+    case SELECT_KEY:  sendKey(0x28); break;
+    case DOWN_KEY:    sendKey(0x51); break;
+    case RIGHT_KEY:   sendKey(0x4F); break;
   }
 }
 
-void handlePress(uint8_t r, uint8_t c) {
-  const KeyDef& kd = keymap[r][c];
-  DBG("PRESS R%uC%u (GPIO%u x GPIO%u)\n", r + 1, c + 1, rowPins[r], colPins[c]);
+// Matrix button definitions
+struct KeyDefinition {
+  const char *letters;
+  int special;
+};
 
-  if (kd.count == 0) return;
-  if (!bleKeyboard.isConnected()) { DBG("  (BT not connected)\n"); return; }
+#define TEXT_KEY(x) {x, -1}
+#define SPEC_KEY(x) {"", x}
+
+const KeyDefinition keymap[5][5] = {
+  {
+    SPEC_KEY(BGV), TEXT_KEY("1ABC"),
+    TEXT_KEY("2DEF"), TEXT_KEY("3GHI"),
+    SPEC_KEY(MELODY)
+  },
+  {
+    SPEC_KEY(VOL_UP), TEXT_KEY("4JKL"),
+    TEXT_KEY("5MNO"), TEXT_KEY("6PQR"),
+    SPEC_KEY(TEMP_UP)
+  },
+  {
+    SPEC_KEY(VOL_DOWN), TEXT_KEY("7STU"),
+    TEXT_KEY("8VWX"), TEXT_KEY("9YZ"),
+    SPEC_KEY(TEMP_DOWN)
+  },
+  {
+    SPEC_KEY(NEXT_SONG), SPEC_KEY(STOP_DELETE),
+    TEXT_KEY("0 "), SPEC_KEY(PLAY_PAUSE),
+    SPEC_KEY(RESERVE)
+  },
+  {
+    SPEC_KEY(LEFT_KEY), SPEC_KEY(UP_KEY),
+    SPEC_KEY(SELECT_KEY), SPEC_KEY(DOWN_KEY),
+    SPEC_KEY(RIGHT_KEY)
+  }
+};
+
+// Multi-Tap state
+char pendingGroup[8] = "";
+uint8_t pendingIndex = 0;
+uint32_t lastTap = 0;
+
+void flushMultiTap() {
+  if (pendingGroup[0]) {
+    sendCharacter(pendingGroup[pendingIndex]);
+  }
+
+  pendingGroup[0] = '\0';
+  pendingIndex = 0;
+}
+
+void multiTap(const char *group) {
+  if (!connected) return;
 
   uint32_t now = millis();
 
-  // Isang function lang -> diretso send, reset ang multi-tap
-  if (kd.count == 1) {
-    sendAction(kd.taps[0]);
-    mtRow = -1; mtCol = -1; mtLastKind = K_NONE;
+  if (pendingGroup[0] &&
+      strcmp(pendingGroup, group) == 0 &&
+      now - lastTap <= MULTITAP_TIMEOUT) {
+
+    pendingIndex++;
+    if (pendingIndex >= strlen(pendingGroup)) {
+      pendingIndex = 0;
+    }
+
+    lastTap = now;
     return;
   }
 
-  // Multi-tap: pareho ang key at nasa loob ng 700ms
-  bool sameKey = (mtRow == (int8_t)r && mtCol == (int8_t)c &&
-                  (now - mtLastTime) <= MULTITAP_TIMEOUT_MS);
+  flushMultiTap();
 
-  if (sameKey) {
-    mtIndex = (mtIndex + 1) % kd.count;
-    // Kapag character ang huling na-type, burahin muna bago palitan
-    if (mtLastKind == K_CHAR) {
-      tapKey(KEY_BACKSPACE);
-      delay(BACKSPACE_GAP_MS);
-    }
-  } else {
-    mtIndex = 0;
-  }
+  strncpy(pendingGroup, group,
+          sizeof(pendingGroup) - 1);
 
-  const Action& a = kd.taps[mtIndex];
-  DBG("  multi-tap index %u\n", mtIndex);
-  sendAction(a);
-
-  mtRow = r; mtCol = c;
-  mtLastKind = a.kind;
-  mtLastTime = millis();   // simula ng 700ms ay pagkatapos ng send
+  pendingIndex = 0;
+  lastTap = now;
 }
 
-// Binabasa ang buong matrix sa DALAWANG direksyon:
-//  1) Row = LOW, Col = INPUT_PULLUP  (karaniwang wiring / walang diode)
-//  2) Col = LOW, Row = INPUT_PULLUP  (kung baligtad ang diode)
-// Kaya gagana ang button kahit alin ang direksyon ng diode o kahit walang diode.
-void readMatrix(bool raw[ROWS][COLS]) {
-  for (uint8_t r = 0; r < ROWS; r++)
-    for (uint8_t c = 0; c < COLS; c++) raw[r][c] = false;
-
-  // --- Direksyon 1: drive ROW ---
-  for (uint8_t c = 0; c < COLS; c++) pinMode(colPins[c], INPUT_PULLUP);
-  for (uint8_t r = 0; r < ROWS; r++) {
-    for (uint8_t i = 0; i < ROWS; i++) pinMode(rowPins[i], INPUT);
-    pinMode(rowPins[r], OUTPUT);
-    digitalWrite(rowPins[r], LOW);
-    delayMicroseconds(60);
-    for (uint8_t c = 0; c < COLS; c++) {
-      if (digitalRead(colPins[c]) == LOW) raw[r][c] = true;
-    }
-  }
-  for (uint8_t i = 0; i < ROWS; i++) pinMode(rowPins[i], INPUT);
-
-  // --- Direksyon 2: drive COL ---
-  for (uint8_t r = 0; r < ROWS; r++) pinMode(rowPins[r], INPUT_PULLUP);
-  for (uint8_t c = 0; c < COLS; c++) {
-    for (uint8_t i = 0; i < COLS; i++) pinMode(colPins[i], INPUT);
-    pinMode(colPins[c], OUTPUT);
-    digitalWrite(colPins[c], LOW);
-    delayMicroseconds(60);
-    for (uint8_t r = 0; r < ROWS; r++) {
-      if (digitalRead(rowPins[r]) == LOW) raw[r][c] = true;
-    }
-  }
-
-  // Ibalik sa idle
-  for (uint8_t i = 0; i < COLS; i++) pinMode(colPins[i], INPUT_PULLUP);
-  for (uint8_t i = 0; i < ROWS; i++) pinMode(rowPins[i], INPUT);
-}
+// Matrix scanning
+bool stableState[5][5] = {};
+bool lastRaw[5][5] = {};
+uint32_t changeTime[5][5] = {};
 
 void scanMatrix() {
-  static bool raw[ROWS][COLS];
-  readMatrix(raw);
   uint32_t now = millis();
 
-  for (uint8_t r = 0; r < ROWS; r++) {
-    for (uint8_t c = 0; c < COLS; c++) {
-      bool pressed = raw[r][c];
+  for (int r = 0; r < 5; r++) {
+    for (int i = 0; i < 5; i++)
+      digitalWrite(ROWS[i], HIGH);
 
-      if (pressed != lastRaw[r][c]) {
-        lastRaw[r][c] = pressed;
-        lastChange[r][c] = now;
+    digitalWrite(ROWS[r], LOW);
+    delayMicroseconds(250);
+
+    for (int c = 0; c < 5; c++) {
+      bool raw = digitalRead(COLS[c]) == LOW;
+
+      if (raw != lastRaw[r][c]) {
+        lastRaw[r][c] = raw;
+        changeTime[r][c] = now;
       }
 
-      if ((now - lastChange[r][c]) >= DEBOUNCE_MS && pressed != stableState[r][c]) {
-        stableState[r][c] = pressed;
-        if (pressed) handlePress(r, c);
+      if (now - changeTime[r][c] >= DEBOUNCE &&
+          stableState[r][c] != raw) {
+
+        stableState[r][c] = raw;
+
+        if (raw) {
+          const KeyDefinition &k = keymap[r][c];
+
+          if (k.special >= 0) {
+            flushMultiTap();
+            specialAction((SpecialKey)k.special);
+          } else {
+            multiTap(k.letters);
+          }
+        }
       }
     }
   }
+
+  for (int i = 0; i < 5; i++)
+    digitalWrite(ROWS[i], HIGH);
 }
 
-// ---------------- Arduino ----------------
 void setup() {
   Serial.begin(115200);
 
-  for (uint8_t i = 0; i < ROWS; i++) pinMode(rowPins[i], INPUT);
-  for (uint8_t i = 0; i < COLS; i++) pinMode(colPins[i], INPUT_PULLUP);
+  for (int i = 0; i < 5; i++) {
+    pinMode(ROWS[i], OUTPUT);
+    digitalWrite(ROWS[i], HIGH);
 
-  memset(stableState, 0, sizeof(stableState));
-  memset(lastRaw, 0, sizeof(lastRaw));
-  memset(lastChange, 0, sizeof(lastChange));
+    pinMode(COLS[i], INPUT_PULLUP);
+  }
 
-  bleKeyboard.begin();
-  Serial.println("VanlynOkeY Keypad BT started");
+  BLEDevice::init(DEVICE_NAME);
+
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new ServerCallbacks());
+
+  hid = new BLEHIDDevice(server);
+
+  keyboardInput = hid->inputReport(1);
+  consumerInput = hid->inputReport(2);
+
+  hid->manufacturer()->setValue("VanlynOkeY");
+  hid->pnp(0x02, 0x303A, 0x1001, 0x0100);
+  hid->hidInfo(0x00, 0x01);
+
+  hid->reportMap((uint8_t *)reportMap,
+                 sizeof(reportMap));
+
+  hid->startServices();
+  hid->setBatteryLevel(100);
+
+  BLEAdvertising *advertising = server->getAdvertising();
+  advertising->setAppearance(0x03C1);
+  advertising->addServiceUUID(
+    hid->hidService()->getUUID());
+
+  advertising->start();
+
+  Serial.println("VanlynOkeY Keypad BT Ready!");
 }
 
-bool wasConnected = false;
-
 void loop() {
-  bool conn = bleKeyboard.isConnected();
-  if (conn != wasConnected) {
-    wasConnected = conn;
-    DBG(conn ? "BT connected\n" : "BT disconnected\n");
+  scanMatrix();
+
+  if (pendingGroup[0] &&
+      millis() - lastTap > MULTITAP_TIMEOUT) {
+    flushMultiTap();
   }
 
-  static uint32_t lastBeat = 0;
-  if (millis() - lastBeat > 5000) {
-    lastBeat = millis();
-    DBG("alive | BT %s\n", conn ? "connected" : "waiting");
-  }
-
-  scanMatrix();            // laging nag-i-scan para makita sa Serial kahit hindi pa connected
-  delay(SCAN_INTERVAL_MS);
+  delay(2);
 }
